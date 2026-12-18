@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""dnotify - post a message to the user's Discord server.
+
+Channels are created on demand, so any channel name works.
+Python stdlib only. Config lives in ~/.config/dnotify (mode 600).
+"""
+import argparse
+import fcntl
+import getpass
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+API = os.environ.get("DNOTIFY_API", "https://discord.com/api/v10")
+HOME = os.environ.get("DNOTIFY_HOME") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "dnotify"
+)
+CONF = os.path.join(HOME, "config.json")
+CACHE = os.path.join(HOME, "channels.json")
+UA = "DiscordBot (https://discord.com/developers/docs, 1.0) dnotify"
+# View Channels, Send Messages, Manage Channels, Attach Files, Embed Links, Read History
+PERMS = 1024 + 2048 + 16 + 32768 + 16384 + 65536
+LIMIT = 2000  # Discord's per-message character cap
+TEXT = 0  # channel type
+
+HELP = """\
+dnotify [-c CHANNEL] [-p] [-f FILE]... MESSAGE
+
+Post MESSAGE to the user's Discord. Markdown works. Prints one line on success.
+  -c CHANNEL  channel name; created if it doesn't exist.
+              Default: the current git repo / directory name.
+  -p          ping the user (phone notification). Use when you need them.
+  -f FILE     attach a file (repeatable, max 10)
+  --list      list existing channels
+  --setup     one-time setup (run by the user)
+
+MESSAGE may also come from stdin:  some-cmd | dnotify -c builds
+A literal \\n in MESSAGE becomes a newline. Text over 2000 chars is attached.
+
+Examples:
+  dnotify "tests green, PR opened: <url>"
+  dnotify -p "blocked: need the staging DB password"
+  dnotify -c research-llm-evals -f report.md "report ready"
+"""
+
+
+def die(msg, code=1):
+    print(f"dnotify: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class ApiError(Exception):
+    def __init__(self, status, body):
+        self.status = status
+        self.code = body.get("code") if isinstance(body, dict) else None
+        self.message = body.get("message") if isinstance(body, dict) else str(body)
+        super().__init__(f"HTTP {status}: {self.message}")
+
+
+def multipart(boundary, payload, files):
+    b = boundary.encode()
+    out = [
+        b"--" + b,
+        b'Content-Disposition: form-data; name="payload_json"',
+        b"Content-Type: application/json",
+        b"",
+        json.dumps(payload).encode(),
+    ]
+    for i, (name, data) in enumerate(files):
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        safe = name.replace('"', "_").replace("\r", "_").replace("\n", "_")
+        out += [
+            b"--" + b,
+            f'Content-Disposition: form-data; name="files[{i}]"; filename="{safe}"'.encode(),
+            f"Content-Type: {ctype}".encode(),
+            b"",
+            data,
+        ]
+    out += [b"--" + b + b"--", b""]
+    return b"\r\n".join(out)
+
+
+def api(method, path, token, body=None, files=None):
+    headers = {"Authorization": f"Bot {token}", "User-Agent": UA}
+    data = None
+    if files:
+        boundary = uuid.uuid4().hex
+        data = multipart(boundary, body, files)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    for attempt in range(5):
+        req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                err = json.loads(raw)
+            except ValueError:
+                err = {"message": raw[:200]}
+            if attempt < 4 and e.code == 429:
+                time.sleep(min(float(err.get("retry_after", 1)), 30) + 0.1)
+                continue
+            if attempt < 4 and e.code >= 500:
+                time.sleep(1 + attempt)
+                continue
+            raise ApiError(e.code, err)
+        except (urllib.error.URLError, TimeoutError) as e:
+            # Safe to retry sends: messages carry an enforced nonce.
+            if attempt < 2:
+                time.sleep(1 + attempt)
+                continue
+            die(f"network error: {getattr(e, 'reason', e)}")
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, obj):
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def config():
+    cfg = load(CONF)
+    if os.environ.get("DNOTIFY_TOKEN"):
+        cfg["token"] = os.environ["DNOTIFY_TOKEN"]
+    if os.environ.get("DNOTIFY_GUILD"):
+        cfg["guild_id"] = os.environ["DNOTIFY_GUILD"]
+    return cfg
+
+
+def slug(name):
+    s = re.sub(r"[^a-z0-9_-]+", "-", name.lower())
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    return s[:100]
+
+
+def default_channel():
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            # Common dir, so every worktree of a repo shares one channel.
+            d = out.stdout.strip().rstrip("/")
+            base = os.path.basename(os.path.dirname(d)) if os.path.basename(d) == ".git" \
+                else re.sub(r"\.git$", "", os.path.basename(d))
+            if slug(base):
+                return slug(base)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return slug(os.path.basename(os.getcwd())) or "general"
+
+
+def resolve(cfg, name, fresh=False):
+    """Channel name -> id, creating the channel if needed.
+
+    Locked so parallel agents don't create duplicate channels.
+    """
+    gid, token = cfg["guild_id"], cfg["token"]
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(os.path.join(HOME, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = load(CACHE)
+        known = cache.get(gid, {})
+        if not fresh and name in known:
+            return known[name]
+        known = {}
+        for c in api("GET", f"/guilds/{gid}/channels", token):
+            if c.get("type") == TEXT:
+                known.setdefault(c["name"], c["id"])
+        if name not in known:
+            c = api("POST", f"/guilds/{gid}/channels", token, {"name": name, "type": TEXT})
+            known[name] = c["id"]
+        cache[gid] = known
+        save(CACHE, cache)
+        return known[name]
+
+
+def send(cfg, channel, text, files, ping):
+    uid = cfg.get("ping_user_id") if ping else None
+    content = (f"<@{uid}> " if uid else "") + text
+    files = list(files)
+    if len(content) > LIMIT:
+        files.insert(0, ("message.md", text.encode()))
+        note = "\n… (full text attached)"
+        content = content[: LIMIT - len(note)].rstrip() + note
+    payload = {
+        "content": content,
+        # Only ever ping the owner, and only with -p: no stray @everyone.
+        "allowed_mentions": {"parse": [], "users": [uid] if uid else []},
+        "nonce": uuid.uuid4().hex[:25],
+        "enforce_nonce": True,
+    }
+    for fresh in (False, True):
+        cid = resolve(cfg, channel, fresh)
+        try:
+            api("POST", f"/channels/{cid}/messages", cfg["token"], payload, files or None)
+            return
+        except ApiError as e:
+            # Channel deleted since we cached it: re-resolve (recreates) once.
+            if e.status == 404 and not fresh:
+                continue
+            raise
+
+
+def explain(e):
+    if e.status == 401:
+        return "Discord rejected the bot token. Run: dnotify --setup"
+    if e.status == 403:
+        return (f"bot lacks permission ({e.message}). It needs View Channels, "
+                "Send Messages, Manage Channels, Attach Files.")
+    if e.status == 413 or e.code == 40005:
+        return "attachment too large for Discord (10 MB limit)"
+    return f"Discord API error {e.status}: {e.message}"
+
+
+def setup():
+    cfg = load(CONF)
+    tty = sys.stdin.isatty()
+    token = os.environ.get("DNOTIFY_TOKEN") or cfg.get("token")
+    if not token:
+        print(
+            "1. In Discord, create a server for your agents (+ → Create My Own).\n"
+            "2. https://discord.com/developers/applications → New Application\n"
+            "   → Bot → Reset Token → copy it.\n"
+        )
+        if not tty:
+            die("no token. Run this in a terminal, or set DNOTIFY_TOKEN.")
+        token = getpass.getpass("Paste bot token (hidden): ").strip()
+    try:
+        me = api("GET", "/users/@me", token)
+    except ApiError as e:
+        die(explain(e))
+    cfg["token"] = token
+    save(CONF, cfg)
+    print(f"Bot: {me['username']}")
+
+    invite = (f"https://discord.com/oauth2/authorize?client_id={me['id']}"
+              f"&scope=bot&permissions={PERMS}")
+    gid = os.environ.get("DNOTIFY_GUILD")
+    waited = False
+    while not gid:
+        guilds = api("GET", "/users/@me/guilds", token)
+        if len(guilds) == 1:
+            gid = guilds[0]["id"]
+            print(f"Server: {guilds[0]['name']}")
+        elif len(guilds) > 1:
+            for i, g in enumerate(guilds, 1):
+                print(f"  {i}. {g['name']}")
+            if not tty:
+                die("bot is in several servers; set DNOTIFY_GUILD=<server id> and rerun.")
+            pick = input("Which server? [number]: ").strip()
+            if pick.isdigit() and 1 <= int(pick) <= len(guilds):
+                gid = guilds[int(pick) - 1]["id"]
+        else:
+            if not waited:
+                print(f"\nInvite the bot to your server (open in a browser):\n  {invite}\n"
+                      "Waiting for it to join… (Ctrl-C to stop; rerun --setup any time)")
+                waited = True
+            time.sleep(3)
+    cfg["guild_id"] = gid
+    try:
+        cfg["ping_user_id"] = api("GET", f"/guilds/{gid}", token)["owner_id"]
+    except ApiError:
+        pass
+    save(CONF, cfg)
+    try:
+        send(cfg, "general", "dnotify is set up ✅ — agents can now post here.", [], True)
+    except ApiError as e:
+        die(explain(e))
+    print("Done. Sent a test message to #general (with a ping).")
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False, usage=argparse.SUPPRESS)
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("-c", "--channel")
+    p.add_argument("-p", "--ping", action="store_true")
+    p.add_argument("-f", "--file", action="append", default=[])
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--setup", action="store_true")
+    p.add_argument("message", nargs="*")
+    try:
+        a = p.parse_args()
+    except SystemExit:
+        die("bad arguments. See: dnotify -h", 2)
+
+    if a.help:
+        print(HELP, end="")
+        return
+    if a.setup:
+        try:
+            setup()
+        except KeyboardInterrupt:
+            die("setup interrupted", 130)
+        return
+
+    cfg = config()
+    if not cfg.get("token") or not cfg.get("guild_id"):
+        die("not set up. Ask the user to run: dnotify --setup")
+
+    try:
+        if a.list:
+            chans = api("GET", f"/guilds/{cfg['guild_id']}/channels", cfg["token"])
+            print("\n".join(sorted(c["name"] for c in chans if c.get("type") == TEXT)))
+            return
+
+        if a.message:
+            text = " ".join(a.message).replace("\\n", "\n")
+        elif not sys.stdin.isatty():
+            text = sys.stdin.read()
+        else:
+            text = ""
+        text = text.strip()
+
+        if len(a.file) > 10:
+            die("max 10 attachments per message")
+        files = []
+        for path in a.file:
+            try:
+                with open(path, "rb") as f:
+                    files.append((os.path.basename(path), f.read()))
+            except OSError as e:
+                die(f"cannot read {path}: {e.strerror}")
+        if not text and not files:
+            die("empty message. See: dnotify -h", 2)
+
+        channel = slug(a.channel) if a.channel else default_channel()
+        if not channel:
+            die(f"invalid channel name: {a.channel!r}", 2)
+        send(cfg, channel, text, files, a.ping)
+        print(f"sent #{channel}")
+    except ApiError as e:
+        die(explain(e))
+
+
+if __name__ == "__main__":
+    main()
